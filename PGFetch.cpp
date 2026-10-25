@@ -1134,8 +1134,10 @@ void PGFetch::settle_stale(std::shared_ptr<FetchTask> task, const db_platform::N
 }
 
 // A row read but not sent, given back: notify.nack with a reason that starts
-// with `unsent:` — http.abandon closes it as not sent and calls nobody when
-// no repeat is left; any other reason reads as outcome unknown.
+// with `unsent:`. On its first delivery the row goes back to the queue
+// whatever max_attempts says — nothing left — and another sender takes it; on
+// a repeat (the first may have gone out) http.abandon closes it as outcome
+// unknown, with the fail callback. Any other reason reads as outcome unknown.
 void PGFetch::give_back(const std::shared_ptr<FetchTask>& task, std::string_view reason)
 {
     if (notify_ && task->row)
