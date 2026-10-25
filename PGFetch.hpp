@@ -10,11 +10,19 @@
 
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 #include <string_view>
+
+// Path `single` of the notify channel `http` needs the db-platform subscriber;
+// a libapostol without it builds the module with the path `legacy` only.
+#if defined(WITH_DB_PLATFORM) && __has_include("apostol/notify_subscriber.hpp")
+#include "apostol/notify_subscriber.hpp"
+#define PGFETCH_NOTIFY 1
+#endif
 
 namespace apostol
 {
@@ -27,13 +35,34 @@ class EventLoop;
 // Helper module that listens for PG NOTIFY on channel "http", fetches
 // outbound HTTP requests via FetchClient, and stores responses back in PG.
 //
-// Lifecycle:
+// Two paths, by the mode of the notify channel `http` (notify.send decides
+// which one a request takes; both may be live during a switch):
+//
+// Path `legacy` — a NOTIFY on "http" carries the request id, every listener
+// hears it:
 //   on_start()  → probe for http.take/http.sweep, pool_.listen("http", ...)
 //   on_notify() → parse request_id, enqueue FetchTask (once per id)
 //   on_ready    → LISTEN confirmed: re-probe, sweep due in sweep_age seconds
 //   heartbeat() → process_queue() + check_timeouts() + sweep when due
 //   on_stop()   → pool_.unlisten("http"); a request out on the wire is
-//                 failed, outcome unknown (T672)
+//                 failed, outcome unknown (T672) — in a build with the path
+//                 `single`, only once busy() has waited for it (the stop
+//                 budget of process.stop_timeout): an answer in time is stored
+//
+// Path `single` (T1102) — a row of notify.queue, handed to one PGFetch:
+//   heartbeat() → until the channel is read `single`: notify.channel_policy;
+//                 then a NotifySubscriber of `http` for the life of the module
+//                 (rows are brought to their end in any mode)
+//   a row       → the first delivery reads the request by http.take, a repeat
+//                 by http.retake (a lifetime that elapsed meanwhile closes it
+//                 as outcome unknown, with the fail callback)
+//   an outcome  → its store, the callback and notify.ack in one transaction,
+//                 written only into an open request (http.try_*): a sender
+//                 whose row went to another is refused (NT409) and rolled back
+//   on_stopping → nothing new taken; busy() while a request is on the wire
+//   on_stop()   → a request still on the wire is NOT failed: its row returns
+//                 by its lease and is sent again under the same headers (the
+//                 idempotency key); one not sent is given back (nack)
 //
 // SQL functions used:
 //   SELECT * FROM http.take('{id}'::uuid)       — the row to send; none = drop silently
@@ -43,6 +72,10 @@ class EventLoop;
 //   SELECT "schema"."done"('{id}')               — done callback   }
 //   SELECT http.fail('{id}'::uuid, '{message}')  — mark failed     } one transaction
 //   SELECT "schema"."fail"('{id}', '{message}')  — fail callback   }
+// Path `single` besides:
+//   SELECT * FROM http.retake('{id}'::uuid)      — the row to send again; none = closed
+//   SELECT http.try_create_response(...)         — response + done, open rows only } with
+//   SELECT http.try_fail('{id}'::uuid, '{msg}')  — failed, open rows only          } notify.ack
 //
 // Mirrors v1 CPGFetch from src/modules/Helpers/PGFetch/.
 //
@@ -60,6 +93,10 @@ public:
     void on_start() override;
     void on_stop() override;
     void heartbeat(std::chrono::system_clock::time_point now) override;
+#ifdef PGFETCH_NOTIFY
+    void on_stopping() override;
+    bool busy() const override;
+#endif
 
     // "schema.func" → "schema"."func"; anything else — nullopt. The form
     // http.create_request accepts; parts are quoted as they are, matching the
@@ -80,6 +117,12 @@ private:
         bool settling{false};          // do_done/do_fail under way: the deadline no longer applies
         bool timed_out{false};
         std::chrono::steady_clock::time_point deadline;
+#ifdef PGFETCH_NOTIFY
+        // Path `single`: the row of notify.queue the request came with; its
+        // outcome goes out beside notify.ack under this token. A delivery of
+        // the same row that came while the outcome was on its way replaces it.
+        std::optional<db_platform::NotifyRow> row;
+#endif
     };
 
     void on_notify(std::string_view channel, std::string_view payload);
@@ -100,6 +143,25 @@ private:
     void settle_threw(const std::shared_ptr<FetchTask>& task, std::string_view what);
     template <typename Send>
     void settle_guarded(const std::shared_ptr<FetchTask>& task, Send&& send);
+
+#ifdef PGFETCH_NOTIFY
+    // The statement written instead when the first one failed (a callback
+    // that threw); empty — none. Given the error.
+    using Fallback = std::function<std::string(std::string_view error)>;
+
+    void read_mode();
+    void start_notify();
+    void on_row(const db_platform::NotifyRow& row);
+    void done_single(std::shared_ptr<FetchTask> task, const FetchResponse& resp);
+    void fail_single(std::shared_ptr<FetchTask> task, std::string_view message);
+    void settle_single(std::shared_ptr<FetchTask> task, std::string sql, Fallback fallback);
+    void settle_again(std::shared_ptr<FetchTask> task, db_platform::NotifyRow row, std::string sql,
+                      Fallback fallback, bool last);
+    void settle_stale(std::shared_ptr<FetchTask> task, const db_platform::NotifyRow& row,
+                      std::string sql, Fallback fallback);
+    void give_back(const std::shared_ptr<FetchTask>& task, std::string_view reason);
+    void stop_notify();
+#endif
 
     PgPool&      pool_;
     Logger&      log_;
@@ -123,6 +185,18 @@ private:
     // Latched by the framework when the shutdown begins — at quiesce() on
     // libapostol with T659, at on_stop() before it: nothing more goes out.
     ModuleManager& modules_;
+
+#ifdef PGFETCH_NOTIFY
+    EventLoop&  loop_;
+    std::string node_;
+    // The probe found what path `single` needs (notify.take, http.retake,
+    // http.try_create_response, http.try_fail); false — the path stays off.
+    bool        single_possible_{false};
+    bool        reading_mode_{false};
+    long        refused_lease_{-1};   // the lease last refused (read_mode), said once
+    std::chrono::steady_clock::time_point next_mode_{};
+    std::unique_ptr<db_platform::NotifySubscriber> notify_;
+#endif
 
     std::deque<std::shared_ptr<FetchTask>> queue_;
 

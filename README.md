@@ -141,6 +141,18 @@ The response and the `done` callback are stored in one transaction, as are the f
 
 On a database without `http.take`/`http.sweep` (db-platform before 1.2.32), or with libapostol without `APOSTOL_PG_LISTEN_READY`, or with no `timeout`, PGFetch says so in the log and runs as before: reads by `http.request(id)`, no resend.
 
+One sender per request: the notify channel `http` in mode `single`
+-
+
+With several copies of the application, every PGFetch hears the notification above. When the db-platform `notify` module has the channel `http` in mode `single` (switched per installation, when every copy is new), a new request is not a notification but a row of `notify.queue`, handed to **one** PGFetch under a token:
+
+- the first delivery is read with `http.take(id)`, a repeat with `http.retake(id)` — a repeat whose lifetime (counted from `http.request.datetime`, the creation of the request) has elapsed is closed there as *outcome unknown*, with the `fail` callback;
+- the outcome, the callback and `notify.ack` go in one transaction, and the outcome is written only into an open request (`http.try_create_response`, `http.try_fail`): a sender whose row was handed to another is refused (`NT409`) and rolled back, the callback is not called twice;
+- a failure (transport error, timeout) ends the row — the `fail` callback is called and the row confirmed, never handed out again: a producer's own repeat does not meet a transport one;
+- on stop PGFetch waits for the requests on the wire (`process.stop_timeout`); one still out is **not** failed: its row returns by its lease and is sent again by the next holder, with the same headers (the idempotency key); a row read and not sent is given back. A row closed without a confirmation is settled by `http.abandon`, the channel's `on_abandon`.
+
+PGFetch reads the channel's mode every 10 s until it is `single`, and from then on keeps the subscriber; the notification path stays for requests sent before the switch. The path is not taken up — an error in the log — without `timeout`, or when the channel's `lease` is shorter than `timeout + 30` s (a repeat would go out beside a request still on the wire). It needs libapostol with `NotifySubscriber` (built `WITH_DB_PLATFORM`) and db-platform with the functions above; without them only the notification path is built or used.
+
 Configuration
 -
 

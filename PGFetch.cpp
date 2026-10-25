@@ -8,6 +8,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace apostol
 {
@@ -22,6 +23,9 @@ constexpr long sweep_age_margin_s = 10 + 20;
 
 constexpr auto probe_retry  = std::chrono::seconds(5);
 constexpr auto sweep_retry  = std::chrono::seconds(10);
+#ifdef PGFETCH_NOTIFY
+constexpr auto mode_every   = std::chrono::seconds(10);
+#endif
 
 // "…" with every " doubled. Local on purpose: pq_quote_ident arrived in
 // libapostol only with a569f64 (T587), and this module builds against older
@@ -74,6 +78,10 @@ PGFetch::PGFetch(Application& app, EventLoop& loop)
     , sweep_limit_(100)
     , sweep_possible_(false)
     , enabled_(true)
+#ifdef PGFETCH_NOTIFY
+    , loop_(loop)
+    , node_(app.node_id())
+#endif
 {
     if (auto* cfg = app.module_config("PGFetch")) {
         if (cfg->contains("timeout") && (*cfg)["timeout"].is_number())
@@ -136,10 +144,22 @@ void PGFetch::on_start()
 // dropped (timed_out). A row read once the shutdown has begun is not sent
 // (do_query): it stays as the database has it — resent by http.sweep on the
 // next start if it has a lifetime, like a request that never reached us.
+//
+// Path `single` is the opposite on purpose (T1008, T1102): failing a request
+// whose row the database will hand out again would make two outcomes and a
+// fail callback beside a repeat under the same idempotency key. Its row stays
+// taken, returns by its lease — longer than any flight, so the repeat cannot
+// overtake this one — and whoever then holds it writes the outcome. The wait
+// for the requests on the wire is busy(); what is still out when the stop
+// timeout ends it is left to the lease.
 
 void PGFetch::on_stop()
 {
     pool_.unlisten("http");
+
+#ifdef PGFETCH_NOTIFY
+    stop_notify();
+#endif
 
     // A snapshot: a settle the pool refuses takes its task out of queue_ (see
     // settle_threw), and the next one must still be failed — the exit is the
@@ -147,6 +167,10 @@ void PGFetch::on_stop()
     std::size_t failed = 0;
     const auto snapshot = queue_;
     for (const auto& task : snapshot) {
+#ifdef PGFETCH_NOTIFY
+        if (task->row)
+            continue;   // stop_notify()
+#endif
         if (task->sent && !task->settling && !task->timed_out) {
             task->timed_out = true;
             do_fail(task, "stopped with the request in flight: the remote may have received it, outcome unknown");
@@ -172,16 +196,35 @@ void PGFetch::probe()
 try {
     probing_ = true;
 
+    // The second column: what path `single` needs besides http.take — the
+    // subscriber's side of notify and the conditional outcomes (T1102).
     pool_.execute(
         "SELECT to_regprocedure('http.take(uuid)') IS NOT NULL"
-        " AND to_regprocedure('http.sweep(interval,integer)') IS NOT NULL",
+        " AND to_regprocedure('http.sweep(interval,integer)') IS NOT NULL,"
+        " to_regprocedure('notify.take(bigint,integer)') IS NOT NULL"
+        " AND to_regprocedure('http.retake(uuid)') IS NOT NULL"
+        " AND to_regprocedure('http.try_create_response(uuid,integer,text,jsonb,bytea)') IS NOT NULL"
+        " AND to_regprocedure('http.try_fail(uuid,text)') IS NOT NULL",
         [this](std::vector<PgResult> results) {
             probing_ = false;
 
-            const bool has = !results.empty() && results[0].rows() > 0 &&
-                             results[0].columns() > 0 && results[0].value(0, 0) != nullptr &&
-                             results[0].value(0, 0)[0] == 't';
+            auto yes = [&results](int column) {
+                return !results.empty() && results[0].rows() > 0 && results[0].columns() > column &&
+                       results[0].value(0, column) != nullptr && results[0].value(0, column)[0] == 't';
+            };
+
+            const bool has = yes(0);
             const Source next = has ? Source::take : Source::request;
+
+#ifdef PGFETCH_NOTIFY
+            const bool single = has && yes(1);
+            if (single != single_possible_) {
+                single_possible_ = single;
+                if (single)
+                    log_.notice("PGFetch: the database has the notify path for http — "
+                                "taken up when the channel is single");
+            }
+#endif
 
             if (next == source_)
                 return;
@@ -278,6 +321,11 @@ void PGFetch::heartbeat(std::chrono::system_clock::time_point /*now*/)
 
     if (source_ == Source::unknown && !probing_ && now_steady >= next_probe_)
         probe();
+
+#ifdef PGFETCH_NOTIFY
+    if (single_possible_ && !notify_ && !reading_mode_ && now_steady >= next_mode_)
+        read_mode();
+#endif
 
     process_queue();
     check_timeouts(now_steady);
@@ -384,6 +432,16 @@ void PGFetch::do_query(std::shared_ptr<FetchTask> task)
 {
     const bool take = source_ == Source::take;
 
+    // Path `single`: a repeat is read by http.retake — sent before, it may
+    // have outlived its lifetime (counted from http.request.datetime, the
+    // request's creation, not from this delivery), and is then
+    // closed there as outcome unknown with its fail callback (rule 13, R1).
+    const char* reader = take ? "http.take" : "http.request";
+#ifdef PGFETCH_NOTIFY
+    if (task->row && task->row->attempts > 1)
+        reader = "http.retake";
+#endif
+
     auto sql = fmt::format(
         "SELECT row_to_json(t)::text FROM ("
         "  SELECT id, type, method, resource, headers,"
@@ -391,12 +449,12 @@ void PGFetch::do_query(std::shared_ptr<FetchTask> task)
         "         done, fail, agent, profile, command, message, data"
         "  FROM {}({}::uuid)"
         ") t",
-        take ? "http.take" : "http.request",
+        reader,
         pq_quote_literal(task->id));
 
     pool_.execute(sql,
         // on_result
-        [this, task, take](std::vector<PgResult> results) {
+        [this, task, take, reader](std::vector<PgResult> results) {
             // Timed out while waiting for the row: failed already, not sent.
             if (task->timed_out)
                 return;
@@ -404,12 +462,29 @@ void PGFetch::do_query(std::shared_ptr<FetchTask> task)
             // The shutdown has begun: a row read now would go out with nobody
             // left to settle it. Not sent, it stays as the database has it.
             if (modules_.stopped()) {
+#ifdef PGFETCH_NOTIFY
+                if (task->row) {
+                    give_back(task, "unsent: stopping, read after the stop began");
+                    return;
+                }
+#endif
                 remove_task(task->id);
                 return;
             }
 
             const bool none = results.empty() || !results[0].ok() ||
                               results[0].rows() == 0 || results[0].columns() == 0;
+
+#ifdef PGFETCH_NOTIFY
+            // Nothing to send (closed, by an outcome or by its lifetime): the
+            // row of the queue is confirmed with nothing beside it.
+            if (none && task->row) {
+                log_.debug("PGFetch: request {} is not to be sent — confirmed without a send", task->id);
+                task->settling = true;
+                settle_single(task, {}, {});
+                return;
+            }
+#endif
 
             // http.take: no row means do not send — gone, done, failed or
             // expired (take closes that one itself). Not a failure: no
@@ -421,14 +496,14 @@ void PGFetch::do_query(std::shared_ptr<FetchTask> task)
             }
 
             if (none) {
-                do_fail(task, "http.request() returned empty result");
+                do_fail(task, fmt::format("{}() returned empty result", reader));
                 return;
             }
 
             // Parse the JSON payload from PG
             const char* val = results[0].value(0, 0);
             if (!val || val[0] == '\0') {
-                do_fail(task, "http.request() returned null");
+                do_fail(task, fmt::format("{}() returned null", reader));
                 return;
             }
 
@@ -447,6 +522,12 @@ void PGFetch::do_query(std::shared_ptr<FetchTask> task)
                 return;
             // Nothing was sent: while stopping, leave the row as it is.
             if (modules_.stopped()) {
+#ifdef PGFETCH_NOTIFY
+                if (task->row) {
+                    give_back(task, "unsent: stopping, the request could not be read");
+                    return;
+                }
+#endif
                 remove_task(task->id);
                 return;
             }
@@ -454,8 +535,10 @@ void PGFetch::do_query(std::shared_ptr<FetchTask> task)
         },
         false,
         // Only reads the row (http.take closes an expired one, which is the
-        // same the second time): sent again after a lost connection, as before
-        // T627 — otherwise a request would fail on a blip before it was sent.
+        // same the second time; http.retake closes it through http.try_fail,
+        // which lets one caller through): sent again after a lost connection,
+        // as before T627 — otherwise a request would fail on a blip before it
+        // was sent.
         PgRetry::if_lost);
 }
 
@@ -561,6 +644,13 @@ std::string PGFetch::callback_of(const FetchTask& task, const char* key) const
 // even be put together.
 void PGFetch::do_done(std::shared_ptr<FetchTask> task, const FetchResponse& resp)
 {
+#ifdef PGFETCH_NOTIFY
+    if (task->row) {
+        done_single(std::move(task), resp);
+        return;
+    }
+#endif
+
     task->settling = true;
 
     // Build response headers JSON
@@ -647,6 +737,13 @@ void PGFetch::do_done(std::shared_ptr<FetchTask> task, const FetchResponse& resp
 // passed on.
 void PGFetch::do_fail(std::shared_ptr<FetchTask> task, std::string_view message)
 {
+#ifdef PGFETCH_NOTIFY
+    if (task->row) {
+        fail_single(std::move(task), message);
+        return;
+    }
+#endif
+
     task->settling = true;
 
     const std::string msg(message);
@@ -718,6 +815,442 @@ void PGFetch::settle_guarded(const std::shared_ptr<FetchTask>& task, Send&& send
         settle_threw(task, e.what());
     }
 }
+
+#ifdef PGFETCH_NOTIFY
+
+// ─── path single: the mode ──────────────────────────────────────────────────
+//
+// Read until the channel is single; from then on the subscriber stays for the
+// life of the module. A channel returned to legacy still has rows to bring to
+// their end, and notify.send alone decides which path a new request takes —
+// the LISTEN on "http" serves the other one meanwhile.
+//
+// The lease of the channel must outlast a flight (rule 13, R3): a row whose
+// lease runs out is handed to another sender, and the repeat would go out
+// beside the request still on the wire, under the same idempotency key. The
+// flight is bounded by timeout + 10 s (the task deadline); the lease counts
+// from the take, and the producer's transaction (20 s) lies before it —
+// the same margin as the sweep age. Short of it the path is not taken up.
+
+void PGFetch::read_mode()
+try {
+    reading_mode_ = true;
+    next_mode_ = std::chrono::steady_clock::now() + mode_every;
+
+    pool_.execute(
+        "SELECT mode, extract(epoch FROM lease)::bigint FROM notify.channel_policy('http')",
+        [this](std::vector<PgResult> results) {
+            reading_mode_ = false;
+
+            if (notify_ || modules_.stopped())
+                return;
+
+            // No row: no channel http — nothing but the path legacy.
+            if (results.empty() || !results[0].ok() || results[0].rows() == 0 || results[0].columns() < 2)
+                return;
+
+            const char* mode = results[0].value(0, 0);
+            if (mode == nullptr || std::string_view(mode) != "single")
+                return;
+
+            const char* lease = results[0].value(0, 1);
+            const long lease_s = lease != nullptr ? std::strtol(lease, nullptr, 10) : 0;
+            const long floor_s = timeout_ms_ / 1000 + sweep_age_margin_s;
+
+            // Read again every mode_every: said as an error once per lease
+            // value, then quietly, until the lease or the mode changes.
+            const bool first = lease_s != refused_lease_;
+            if (timeout_ms_ <= 0 || lease_s < floor_s)
+                refused_lease_ = lease_s;
+
+            if (timeout_ms_ <= 0) {
+                const auto why = std::string_view("no timeout — a request in flight is unbounded, no lease covers it");
+                if (first)
+                    log_.error("PGFetch: the channel http is single, its path is not taken up: {}", why);
+                else
+                    log_.debug("PGFetch: the channel http is single, its path is not taken up: {}", why);
+                return;
+            }
+            if (lease_s < floor_s) {
+                const auto why = fmt::format("lease {} s is shorter than timeout + {} s ({} s) — a repeat would go "
+                                             "out beside a request on the wire", lease_s, sweep_age_margin_s, floor_s);
+                if (first)
+                    log_.error("PGFetch: the channel http is single, its path is not taken up: {}", why);
+                else
+                    log_.debug("PGFetch: the channel http is single, its path is not taken up: {}", why);
+                return;
+            }
+
+            start_notify();
+        },
+        [this](std::string_view error) {
+            reading_mode_ = false;
+            log_.error("PGFetch: the mode of the channel http is not read: {}", error);
+        });
+} catch (...) {
+    reading_mode_ = false;
+    throw;
+}
+
+void PGFetch::start_notify()
+{
+    db_platform::NotifySubscriber::Options options;
+    options.channel     = "http";
+    options.node        = node_;
+    options.application = "PGFetch";
+    options.role        = "helper";
+
+    notify_ = std::make_unique<db_platform::NotifySubscriber>(pool_, loop_, log_, std::move(options),
+        [this](const db_platform::NotifyRow& row) { on_row(row); });
+
+    log_.notice("PGFetch: the channel http is single — requests are taken from notify.queue");
+    notify_->start();
+}
+
+// ─── path single: a row ─────────────────────────────────────────────────────
+
+void PGFetch::on_row(const db_platform::NotifyRow& row)
+{
+    if (modules_.stopped()) {
+        notify_->refuse(row, "unsent: stopping, taken after the stop began");
+        return;
+    }
+
+    // The payload is the request id (http.ft_request_after_insert).
+    const std::string& id = row.payload;
+    if (id.empty()) {
+        notify_->refuse(row, "unsent: the row carries no request id");
+        return;
+    }
+
+    // The same request handed out again while this module still has it — its
+    // lease ran out under a flight or a settle that took too long. The token
+    // of the old delivery is not current: whatever outcome is written here
+    // goes out under the new one.
+    for (const auto& t : queue_) {
+        if (t->id == id) {
+            log_.warn("PGFetch: request {} delivered again (attempt {}) while still here — "
+                      "its outcome goes out under the new delivery", id, row.attempts);
+            t->row = row;
+            return;
+        }
+    }
+
+    auto task = std::make_shared<FetchTask>();
+    task->id  = id;
+    task->row = row;
+
+    queue_.push_back(std::move(task));
+}
+
+// ─── path single: the outcome ───────────────────────────────────────────────
+//
+// As on the path legacy, the outcome and the producer's callback are one
+// transaction — and the confirmation joins them (notify.ack, last): under a
+// token that is not current the whole of it is rolled back. The outcome is
+// written only into an open request (http.try_create_response, http.try_fail):
+// a closed one — by another sender, or by its lifetime — gets nothing, and its
+// callback is not called. A failure here is the transport's end with the
+// row, as the producer's own repeat expects it (rule 13, R2): the fail
+// callback is called and the row confirmed, never handed out again.
+
+void PGFetch::done_single(std::shared_ptr<FetchTask> task, const FetchResponse& resp)
+{
+    task->settling = true;
+
+    auto resp_headers_json = headers_to_json(resp.headers);
+    auto body_sql = resp.body.empty()
+        ? std::string("null")
+        : bytea_sql(resp.body);
+
+    const auto id = pq_quote_literal(task->id);
+    const auto store = fmt::format(
+        "http.try_create_response({}, {}, {}, {}::jsonb, {})",
+        id,
+        resp.status_code,
+        pq_quote_literal(std::string(status_text(
+            static_cast<HttpStatus>(resp.status_code)))),
+        pq_quote_literal(resp_headers_json),
+        body_sql);
+
+    const auto done_func = callback_of(*task, "done");
+    if (done_func.empty()) {
+        settle_single(std::move(task), "SELECT " + store, {});
+        return;
+    }
+
+    const auto ident = callback_ident(done_func);
+    if (!ident) {
+        auto msg = fmt::format("done callback '{}' is not a function name — not called", done_func);
+        log_.error("PGFetch: request {}: {}", task->id, msg);
+        settle_single(std::move(task),
+                      fmt::format("SELECT http.fail({}, {}) FROM {} AS t(ok) WHERE t.ok", id,
+                                  pq_quote_literal(msg), store),
+                      {});
+        return;
+    }
+
+    // A callback that throws takes the response down with it; the request is
+    // then stored with the reason and marked failed — again only if open — so
+    // that it does not look delivered.
+    auto sql = fmt::format("SELECT {}({}) FROM {} AS t(ok) WHERE t.ok", *ident, id, store);
+
+    // Copied first: the task is moved into the call beside the fallback.
+    const std::string rid = task->id;
+    settle_single(std::move(task), std::move(sql),
+        [this, rid, id, store, done_func](std::string_view error) {
+            auto msg = fmt::format("response and done callback {} rolled back: {}", done_func, error);
+            log_.error("PGFetch: request {}: {}", rid, msg);
+            return fmt::format("SELECT http.fail({}, {}) FROM {} AS t(ok) WHERE t.ok", id,
+                               pq_quote_literal(msg), store);
+        });
+}
+
+void PGFetch::fail_single(std::shared_ptr<FetchTask> task, std::string_view message)
+{
+    task->settling = true;
+
+    const std::string msg(message);
+    const auto id = pq_quote_literal(task->id);
+
+    const auto fail_func = callback_of(*task, "fail");
+    if (fail_func.empty()) {
+        settle_single(std::move(task), fmt::format("SELECT http.try_fail({}, {})", id, pq_quote_literal(msg)), {});
+        return;
+    }
+
+    const auto ident = callback_ident(fail_func);
+    if (!ident) {
+        auto why = fmt::format("{}; fail callback '{}' is not a function name — not called", msg, fail_func);
+        log_.error("PGFetch: request {}: {}", task->id, why);
+        settle_single(std::move(task), fmt::format("SELECT http.try_fail({}, {})", id, pq_quote_literal(why)), {});
+        return;
+    }
+
+    auto sql = fmt::format("SELECT {}({}, {}) FROM http.try_fail({}, {}) AS t(ok) WHERE t.ok",
+                           *ident, id, pq_quote_literal(msg), id, pq_quote_literal(msg));
+
+    const std::string rid = task->id;
+    settle_single(std::move(task), std::move(sql),
+        [this, rid, id, msg, fail_func](std::string_view error) {
+            auto why = fmt::format("{}; fail callback {} rolled back: {}", msg, fail_func, error);
+            log_.error("PGFetch: request {}: {}", rid, why);
+            return fmt::format("SELECT http.try_fail({}, {})", id, pq_quote_literal(why));
+        });
+}
+
+// The first send goes through the subscriber, which takes the row off its
+// list. The subscriber does not send again after a lost connection, and a
+// failure there may be either that or a statement that failed: the same
+// statement is sent once more by the module itself, on a pool that resends
+// after a lost connection — committed the first time, it is refused by the
+// confirmation (NT409) and changes nothing. Failing again, it is a statement
+// that fails: its fallback, if it has one, is written instead.
+void PGFetch::settle_single(std::shared_ptr<FetchTask> task, std::string sql, Fallback fallback)
+{
+    task->settling = true;
+    const auto row = *task->row;
+
+    if (!notify_) {
+        settle_again(std::move(task), row, std::move(sql), std::move(fallback), false);
+        return;
+    }
+
+    auto on_done = [this, task](std::vector<PgResult>) { remove_task(task->id); };
+    auto on_fail = [this, task, row, sql, fallback](std::string_view error, bool stale) {
+        if (stale) {
+            settle_stale(task, row, sql, fallback);
+            return;
+        }
+        log_.warn("PGFetch: request {}: outcome and confirmation not written ({}) — sent again", task->id, error);
+        settle_again(task, row, sql, fallback, false);
+    };
+
+    // quiet: the statement carries the response as the far end sent it (see do_done).
+    settle_guarded(task, [&] {
+        notify_->complete(row, sql, std::move(on_done), std::move(on_fail), /*quiet=*/true);
+    });
+}
+
+void PGFetch::settle_again(std::shared_ptr<FetchTask> task, db_platform::NotifyRow row, std::string sql,
+                           Fallback fallback, bool last)
+{
+    auto statement = db_platform::NotifySubscriber::ack_sql(row, sql);
+
+    auto on_result = [this, task, row, sql, fallback, last](std::vector<PgResult> results) {
+        const auto bad = std::find_if(results.begin(), results.end(),
+            [](const PgResult& r) { return !r.ok(); });
+
+        if (bad == results.end()) {
+            remove_task(task->id);
+            return;
+        }
+
+        if (std::string_view(bad->sqlstate()) == "NT409") {
+            settle_stale(task, row, sql, fallback);
+            return;
+        }
+
+        const std::string error(bad->error_message());
+        if (!last && fallback) {
+            settle_again(task, row, fallback(error), {}, true);
+            return;
+        }
+
+        // Delivered again to this module while the last send was out: the
+        // row is held under the new token now, and given up here it would sit
+        // in the subscriber until its lease — written under the new one.
+        if (task->row && task->row->token != row.token) {
+            settle_stale(task, row, sql, fallback);
+            return;
+        }
+
+        log_.error("PGFetch: request {}: outcome not written, its row returns by the lease: {}", task->id, error);
+        remove_task(task->id);
+    };
+
+    settle_guarded(task, [&] {
+        pool_.execute(std::move(statement), std::move(on_result), {}, /*quiet=*/true, PgRetry::if_lost);
+    });
+}
+
+// NT409: what was sent with the confirmation is rolled back. Either an
+// earlier send of this very outcome committed (a resend after a lost
+// connection), or the row went to another sender, which writes its own —
+// or, delivered again meanwhile, it is this module's under a new token.
+void PGFetch::settle_stale(std::shared_ptr<FetchTask> task, const db_platform::NotifyRow& row,
+                           std::string sql, Fallback fallback)
+{
+    if (task->row && task->row->token != row.token) {
+        log_.notice("PGFetch: request {}: delivered again meanwhile — the outcome goes out under the new delivery",
+                    task->id);
+        settle_single(std::move(task), std::move(sql), std::move(fallback));
+        return;
+    }
+
+    log_.warn("PGFetch: request {}: the row is not this delivery's any more — the outcome written here is "
+              "rolled back (written already, or by the sender that holds the row now)", task->id);
+    remove_task(task->id);
+}
+
+// A row read but not sent, given back: notify.nack with a reason that starts
+// with `unsent:` — http.abandon closes it as not sent and calls nobody when
+// no repeat is left; any other reason reads as outcome unknown.
+void PGFetch::give_back(const std::shared_ptr<FetchTask>& task, std::string_view reason)
+{
+    if (notify_ && task->row)
+        settle_guarded(task, [&] { notify_->refuse(*task->row, reason); });
+    remove_task(task->id);
+}
+
+// ─── path single: the stop ──────────────────────────────────────────────────
+
+void PGFetch::on_stopping()
+{
+    if (!notify_)
+        return;
+
+    // Not chosen as an addressee any more, nothing new taken.
+    notify_->drain();
+
+    // Rows read in and waiting for the heartbeat that would send them — it is
+    // not called from here on: given back, unsent.
+    std::vector<std::shared_ptr<FetchTask>> waiting;
+    for (const auto& t : queue_) {
+        if (t->row && !t->in_progress)
+            waiting.push_back(t);
+    }
+    for (const auto& t : waiting)
+        give_back(t, "unsent: stopping, not sent yet");
+}
+
+// A request on the wire: its outcome is the far end's, and the stop waits for
+// it (up to process.stop_timeout; curl ends it by the timeout). Both paths —
+// on the path legacy an answer that comes in time is stored as such instead of
+// "stopped with the request in flight".
+bool PGFetch::busy() const
+{
+    return std::any_of(queue_.begin(), queue_.end(), [](const auto& t) {
+        return t->sent && !t->settling && !t->timed_out;
+    });
+}
+
+// The subscriber is not stopped by NotifySubscriber::stop(): that gives back
+// every row still with the module, the ones on the wire too, and the next
+// sender would repeat them at once, beside the flight (R3). Here a row on the
+// wire stays taken and returns by its lease; one read and not sent is given
+// back; the subscriber is deregistered — in one batch on the listener, as the
+// subscriber does it (the pool's connections may be held by work that hangs).
+void PGFetch::stop_notify()
+{
+    if (!notify_)
+        return;
+
+    const int number = notify_->number();
+
+    std::string sql;
+    if (number != 0)
+        sql += fmt::format("SELECT notify.drain({}); ", number);
+
+    std::size_t left = 0;
+    std::size_t refused = 0;
+    const auto snapshot = queue_;
+    for (const auto& task : snapshot) {
+        if (!task->row)
+            continue;
+
+        if (task->sent) {
+            // Its answer, if one comes now, is dropped (timed_out): the row is
+            // still taken under this token and the next holder sends it again.
+            if (!task->settling && !task->timed_out) {
+                task->timed_out = true;
+                ++left;
+            }
+            continue;
+        }
+
+        // Its confirmation is on the way: left alone.
+        if (task->settling)
+            continue;
+
+        sql += fmt::format(
+            "DO $pgfetch$ BEGIN PERFORM notify.nack({}, {}, 'unsent: stopping, not sent'); "
+            "EXCEPTION WHEN SQLSTATE 'NT409' THEN NULL; END $pgfetch$; ",
+            task->row->id, task->row->token);
+        ++refused;
+        remove_task(task->id);
+    }
+
+    if (number != 0)
+        sql += fmt::format("SELECT notify.unsubscribe({})", number);
+
+    if (left > 0)
+        log_.warn("PGFetch: stopping with {} request(s) in flight — not failed: each returns by its lease "
+                  "and is sent again under the same headers", left);
+
+    if (!sql.empty()) {
+        log_.notice("PGFetch: subscriber {} of http stopping — {} unsent row(s) given back, deregistering",
+                    number, refused);
+        try {
+            pool_.listener_execute(std::move(sql),
+                [this](std::vector<PgResult> results) {
+                    const auto bad = std::find_if(results.begin(), results.end(),
+                        [](const PgResult& r) { return !r.ok(); });
+                    if (bad != results.end())
+                        log_.error("PGFetch: the subscriber of http did not stop cleanly: {}", bad->error_message());
+                },
+                {}, /*quiet=*/false);
+        } catch (const std::exception& e) {
+            // The rows return by their lease, the subscriber is forgotten by
+            // its heartbeat: nothing here outlives the process.
+            log_.error("PGFetch: the subscriber of http not deregistered, the pool refused: {}", e.what());
+        }
+    }
+
+    notify_.reset();
+}
+
+#endif // PGFETCH_NOTIFY
 
 // ─── check_timeouts ─────────────────────────────────────────────────────────
 
