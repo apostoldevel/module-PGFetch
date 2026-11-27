@@ -28,7 +28,7 @@ constexpr auto mode_every   = std::chrono::seconds(10);
 #endif
 
 // "…" with every " doubled. Local on purpose: pq_quote_ident arrived in
-// libapostol only with a569f64 (T587), and this module builds against older
+// libapostol only with a569f64, and this module builds against older
 // pins in other projects.
 std::string quote_ident(std::string_view name)
 {
@@ -138,14 +138,14 @@ void PGFetch::on_start()
 // A request out on the wire has no outcome yet, and nothing waits for one:
 // the shutdown drain counts database queries only, so the process would exit
 // with the row in state 1 — never sent again without a lifetime, and with one
-// sent twice (T672). It is failed here, as a timeout is: the remote may have
+// sent twice. It is failed here, as a timeout is: the remote may have
 // acted on it, and the message says so. A failure written from on_stop() is
 // delivered by the drain that follows; an answer arriving after it is
 // dropped (timed_out). A row read once the shutdown has begun is not sent
 // (do_query): it stays as the database has it — resent by http.sweep on the
 // next start if it has a lifetime, like a request that never reached us.
 //
-// Path `single` is the opposite on purpose (T1008, T1102): failing a request
+// Path `single` is the opposite on purpose: failing a request
 // whose row the database will hand out again would make two outcomes and a
 // fail callback beside a repeat under the same idempotency key. Its row stays
 // taken, returns by its lease — longer than any flight, so the repeat cannot
@@ -188,7 +188,7 @@ void PGFetch::on_stop()
 // old reading by id and no resend: the module runs in projects on other pins.
 
 // execute() can throw (epoll registration of a connection or of its reconnect
-// timer — T767). The query is then not in the pool and no callback will come
+// timer). The query is then not in the pool and no callback will come
 // to lower the flag: left up, the source of a row would never be learnt and no
 // probe sent again. Thrown on, as before: the caller decides what a failed
 // start is; only the state it would have waited for is not left behind.
@@ -197,7 +197,7 @@ try {
     probing_ = true;
 
     // The second column: what path `single` needs besides http.take — the
-    // subscriber's side of notify and the conditional outcomes (T1102).
+    // subscriber's side of notify and the conditional outcomes.
     pool_.execute(
         "SELECT to_regprocedure('http.take(uuid)') IS NOT NULL"
         " AND to_regprocedure('http.sweep(interval,integer)') IS NOT NULL,"
@@ -273,7 +273,7 @@ void PGFetch::on_listen_ready()
     // Every (re)subscription: whatever was inserted before it may have
     // notified nobody. Once it is older than any flight, sweep hands it out.
     //
-    // A probe the pool refuses (T767, epoll) is not passed on: out of here it
+    // A probe the pool refuses (epoll) is not passed on: out of here it
     // would reach the listener's I/O handler, which shuts the connection that
     // carries the NOTIFY subscription, and skip the sweep scheduling below. The
     // flag is down; heartbeat() sends the probe again.
@@ -394,7 +394,7 @@ void PGFetch::do_sweep()
 // ─── process_queue ──────────────────────────────────────────────────────────
 
 // A refused execute in do_query() and do_sweep() is not caught: they are
-// reached from heartbeat() only, where an exception ends the helper (T637 — a
+// reached from heartbeat() only, where an exception ends the helper (a
 // timer unwinds the loop), and the rows it leaves in state 1 are sent again by
 // http.sweep at the next start. A settle is different: it is also reached from
 // the pool's and the fetch client's callbacks, where nothing would undo it.
@@ -405,7 +405,7 @@ void PGFetch::process_queue()
     // unanswered (a failure line counts what waits; a database that is away
     // leaves no line of ours — nothing arrives then either). Deliberately:
     // reading by http.request instead would send what http.take would close
-    // as expired — a lifetime is the point of T577 — and failing a waiting
+    // as expired — a request's lifetime is the point — and failing a waiting
     // request needs the very database that is answering with errors. When
     // the probe answers, each waiting row is read as that database reads
     // it: http.take settles it by its lifetime; a database without
@@ -537,7 +537,7 @@ void PGFetch::do_query(std::shared_ptr<FetchTask> task)
         // Only reads the row (http.take closes an expired one, which is the
         // same the second time; http.retake closes it through http.try_fail,
         // which lets one caller through): sent again after a lost connection,
-        // as before T627 — otherwise a request would fail on a blip before it
+        // otherwise a request would fail on a blip before it
         // was sent.
         PgRetry::if_lost);
 }
@@ -628,7 +628,7 @@ std::string PGFetch::callback_of(const FetchTask& task, const char* key) const
 // then stored again on its own and marked failed with the reason. Stored
 // with state 2 while the callback's work was lost, it would look delivered.
 
-// A throw out of the pool's execute() (T767: nothing of the query is left in
+// A throw out of the pool's execute() (epoll: nothing of the query is left in
 // the pool, no callback comes) would leave a settling task in queue_ for the
 // life of the process: its deadline is off, enqueue() refuses its id and
 // http.sweep's resend of it is dropped. It is taken out here, as `lost` does
@@ -681,9 +681,9 @@ void PGFetch::do_done(std::shared_ptr<FetchTask> task, const FetchResponse& resp
     // all headers and the whole body (hex, trivially decoded). Such bodies hold
     // credentials: an OAuth access_token, Stripe's PaymentIntent client_secret,
     // an OCPI partner's token from /credentials. PgPool logs statement text, and
-    // a dedicated postgres.log keeps it at debug (T713).
+    // a dedicated postgres.log keeps it at debug.
     //
-    // Every store below is sent again after a lost connection (T627): a
+    // Every store below is sent again after a lost connection: a
     // repeat of one that committed stops on http.response's primary key and
     // rolls back whole. Not repeated, a store lost before its commit would
     // leave the request in state 1 — and one with a lifetime (expire) for
@@ -795,13 +795,13 @@ void PGFetch::settle_threw(const std::shared_ptr<FetchTask>& task, std::string_v
                "database has it: {}", task->id, what);
 }
 
-// Runs @p send — one `pool_.execute(...)` of a settle: a refusal (T767 — epoll,
+// Runs @p send — one `pool_.execute(...)` of a settle: a refusal (epoll,
 // nothing of the query stays in the pool, no callback comes) takes the task out
 // of queue_ instead of leaving it settling for the life of the process. Caught
 // around the call only, whatever builds its arguments is the caller's own.
 //
 // The call stays written out at every site, not forwarded through a wrapper
-// that takes the arguments: bin/csms-sql-guard (T038) reads each
+// that takes the arguments: the statement inventory check reads each
 // `<obj>.execute(` and its `quiet` argument by position — a forwarding
 // template is one call with `std::forward<Args>(args)...`, which it takes for
 // plain, and every response store (credentials in headers and body) would

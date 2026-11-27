@@ -45,11 +45,11 @@ class EventLoop;
 //   on_ready    → LISTEN confirmed: re-probe, sweep due in sweep_age seconds
 //   heartbeat() → process_queue() + check_timeouts() + sweep when due
 //   on_stop()   → pool_.unlisten("http"); a request out on the wire is
-//                 failed, outcome unknown (T672) — in a build with the path
+//                 failed, outcome unknown — in a build with the path
 //                 `single`, only once busy() has waited for it (the stop
 //                 budget of process.stop_timeout): an answer in time is stored
 //
-// Path `single` (T1102) — a row of notify.queue, handed to one PGFetch:
+// Path `single` — a row of notify.queue, handed to one PGFetch:
 //   heartbeat() → until the channel is read `single`: notify.channel_policy;
 //                 then a NotifySubscriber of `http` for the life of the module
 //                 (rows are brought to their end in any mode)
@@ -183,7 +183,7 @@ private:
     std::chrono::steady_clock::time_point sweep_started_{};
     bool        sweeping_{false};
     // Latched by the framework when the shutdown begins — at quiesce() on
-    // libapostol with T659, at on_stop() before it: nothing more goes out.
+    // a libapostol that has it, at on_stop() on an older one: nothing more goes out.
     ModuleManager& modules_;
 
 #ifdef PGFETCH_NOTIFY
