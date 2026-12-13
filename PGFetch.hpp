@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -132,6 +133,9 @@ private:
     void do_sweep();
     void do_query(std::shared_ptr<FetchTask> task);
     void do_curl(std::shared_ptr<FetchTask> task);
+    void fetch_attachment(std::shared_ptr<FetchTask> task);
+    void send_request(std::shared_ptr<FetchTask> task, const std::string& method,
+                      const std::string& url, const nlohmann::json& fields, std::string content);
     void do_done(std::shared_ptr<FetchTask> task, const FetchResponse& resp);
     void do_fail(std::shared_ptr<FetchTask> task, std::string_view message);
 
@@ -166,6 +170,7 @@ private:
     PgPool&      pool_;
     Logger&      log_;
     FetchClient  fetch_;
+    std::filesystem::path files_path_;
     long        timeout_ms_;
     long        sweep_age_s_;
     long        sweep_limit_;

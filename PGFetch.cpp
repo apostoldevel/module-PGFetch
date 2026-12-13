@@ -4,11 +4,20 @@
 #include "apostol/application.hpp"
 
 #include "apostol/pg_utils.hpp"
+#include "apostol/base64.hpp"
+#include "apostol/file_utils.hpp"
 
 #include <fmt/format.h>
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
+#include <fcntl.h>
+#include <linux/openat2.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace apostol
 {
@@ -59,6 +68,38 @@ std::string bytea_sql(std::string_view bytes)
     return out;
 }
 
+std::string attachment_bytes(const std::filesystem::path& root, const std::string& path)
+{
+    if (!is_safe_path(path) || path.front() == '/')
+        throw std::invalid_argument("invalid attachment path");
+    int dir = ::open(root.c_str(), O_DIRECTORY | O_CLOEXEC | O_PATH);
+    if (dir < 0)
+        throw std::runtime_error("attachment directory unavailable");
+    open_how how{};
+    how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+    int fd = ::syscall(SYS_openat2, dir, path.c_str(), &how, sizeof(how));
+    ::close(dir);
+    if (fd < 0)
+        throw std::runtime_error("attachment unavailable");
+    auto close_file = [](FILE* stream) { std::fclose(stream); };
+    std::unique_ptr<FILE, decltype(close_file)> file(::fdopen(fd, "rb"), close_file);
+    if (!file) {
+        ::close(fd);
+        throw std::runtime_error("attachment unavailable");
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) || !S_ISREG(st.st_mode))
+        throw std::runtime_error("attachment is not a regular file");
+    std::string bytes;
+    char chunk[65536];
+    while (auto n = std::fread(chunk, 1, sizeof(chunk), file.get()))
+        bytes.append(chunk, n);
+    if (std::ferror(file.get()))
+        throw std::runtime_error("attachment read failed");
+    return bytes;
+}
+
 std::string fail_sql(const std::string& id, const std::string& message)
 {
     return fmt::format("SELECT http.fail({}, {})", pq_quote_literal(id), pq_quote_literal(message));
@@ -83,6 +124,8 @@ PGFetch::PGFetch(Application& app, EventLoop& loop)
     , node_(app.node_id())
 #endif
 {
+    const auto* file_cfg = app.module_config("PGFile");
+    files_path_ = app.resolve_path(file_cfg ? file_cfg->value("path", "") : "", "files");
     if (auto* cfg = app.module_config("PGFetch")) {
         if (cfg->contains("timeout") && (*cfg)["timeout"].is_number())
             timeout_ms_ = (*cfg)["timeout"].get<long>() * 1000;
@@ -445,7 +488,7 @@ void PGFetch::do_query(std::shared_ptr<FetchTask> task)
     auto sql = fmt::format(
         "SELECT row_to_json(t)::text FROM ("
         "  SELECT id, type, method, resource, headers,"
-        "         convert_from(content, 'UTF-8') AS content,"
+        "         encode(content, 'base64') AS content,"
         "         done, fail, agent, profile, command, message, data"
         "  FROM {}({}::uuid)"
         ") t",
@@ -557,19 +600,69 @@ void PGFetch::do_curl(std::shared_ptr<FetchTask> task)
         return;
     }
 
-    // Request headers
-    std::vector<std::pair<std::string, std::string>> headers;
-    if (p.contains("headers") && p["headers"].is_object()) {
-        for (auto& [k, v] : p["headers"].items()) {
-            if (v.is_string())
-                headers.emplace_back(k, v.get<std::string>());
+    const auto fields = p.value("headers", nlohmann::json(nullptr));
+    for (const auto& [name, value] : fields.items()) {
+        if (::strcasecmp(name.c_str(), "x-attache-file") == 0) {
+            if (method != "PUT") {
+                do_fail(task, "attachment requires PUT");
+                return;
+            }
+            fetch_attachment(task);
+            return;
         }
     }
-
-    // Request body (may be base64-encoded in payload)
     std::string content;
-    if (p.contains("content") && p["content"].is_string()) {
-        content = p["content"].get<std::string>();
+    if (p["content"].is_string())
+        content = base64_decode(p["content"].get_ref<const std::string&>());
+    send_request(task, method, url, fields, std::move(content));
+}
+
+void PGFetch::fetch_attachment(std::shared_ptr<FetchTask> task)
+{
+    auto sql = fmt::format("SELECT row_to_json(a) FROM http.get_s3_attachment({}::uuid) a",
+                           pq_quote_literal(task->id));
+    pool_.execute(sql, [this, task](std::vector<PgResult> results) {
+        if (task->timed_out) return;
+        if (modules_.stopped()) {
+#ifdef PGFETCH_NOTIFY
+            if (task->row) {
+                give_back(task, "unsent: stopping before upload");
+                return;
+            }
+#endif
+            remove_task(task->id);
+            return;
+        }
+        try {
+            if (results.size() != 1 || !results.front().ok() || results.front().rows() != 1)
+                throw std::runtime_error("missing attachment");
+            auto attachment = nlohmann::json::parse(results.front().value(0, 0));
+            auto bytes = attachment_bytes(files_path_, attachment.at("relative_path").get<std::string>());
+            auto hash = attachment.at("sha256").get<std::string>();
+            if (hash.size() != 64 || sha256_hex(bytes) != hash)
+                throw std::runtime_error("attachment digest mismatch");
+            auto url = attachment.at("resource").get<std::string>();
+            const auto& fields = attachment.at("headers");
+            if ((!url.starts_with("https://") && !url.starts_with("http://")) || !fields.is_object())
+                throw std::runtime_error("invalid attachment destination");
+            send_request(task, "PUT", url, fields, std::move(bytes));
+        } catch (const std::exception&) {
+            do_fail(task, "attachment unavailable");
+        }
+    }, [this, task](std::string_view) {
+        if (!task->timed_out) do_fail(task, "attachment lookup failed");
+    }, true);
+}
+
+void PGFetch::send_request(std::shared_ptr<FetchTask> task, const std::string& method,
+                           const std::string& url, const nlohmann::json& fields, std::string content)
+{
+    std::vector<std::pair<std::string, std::string>> headers;
+    if (fields.is_object()) {
+        for (const auto& [name, value] : fields.items()) {
+            if (value.is_string() && ::strcasecmp(name.c_str(), "x-attache-file") != 0)
+                headers.emplace_back(name, value.get<std::string>());
+        }
     }
 
     task->sent = true;
