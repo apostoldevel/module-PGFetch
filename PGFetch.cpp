@@ -10,8 +10,10 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <stdexcept>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <strings.h>
@@ -68,7 +70,17 @@ std::string bytea_sql(std::string_view bytes)
     return out;
 }
 
-std::string attachment_bytes(const std::filesystem::path& root, const std::string& path)
+// The attachment is larger than max_attachment_size; its text is the failure.
+struct AttachmentTooLarge : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+
+// The whole file, read on the loop: a regular file has no non-blocking read,
+// and the request body is one buffer. max_size bounds both the memory and the
+// time the loop is held; zero — no bound.
+std::string attachment_bytes(const std::filesystem::path& root, const std::string& path,
+                             std::size_t max_size)
 {
     if (!is_safe_path(path) || path.front() == '/')
         throw std::invalid_argument("invalid attachment path");
@@ -91,10 +103,19 @@ std::string attachment_bytes(const std::filesystem::path& root, const std::strin
     struct stat st{};
     if (::fstat(fd, &st) || !S_ISREG(st.st_mode))
         throw std::runtime_error("attachment is not a regular file");
+    auto too_large = [max_size] {
+        return AttachmentTooLarge(fmt::format("attachment larger than {} bytes", max_size));
+    };
+    if (max_size > 0 && static_cast<std::uintmax_t>(st.st_size) > max_size)
+        throw too_large();
     std::string bytes;
+    bytes.reserve(static_cast<std::size_t>(st.st_size));
     char chunk[65536];
-    while (auto n = std::fread(chunk, 1, sizeof(chunk), file.get()))
+    while (auto n = std::fread(chunk, 1, sizeof(chunk), file.get())) {
         bytes.append(chunk, n);
+        if (max_size > 0 && bytes.size() > max_size)   // grew while read
+            throw too_large();
+    }
     if (std::ferror(file.get()))
         throw std::runtime_error("attachment read failed");
     return bytes;
@@ -133,6 +154,13 @@ PGFetch::PGFetch(Application& app, EventLoop& loop)
             sweep_age_s_ = (*cfg)["sweep_age"].get<long>();
         if (cfg->contains("sweep_limit") && (*cfg)["sweep_limit"].is_number())
             sweep_limit_ = (*cfg)["sweep_limit"].get<long>();
+        if (cfg->contains("max_attachment_size")) {
+            const auto& v = (*cfg)["max_attachment_size"];
+            if (!v.is_number_unsigned())
+                throw std::invalid_argument(
+                    "PGFetch: max_attachment_size must be a non-negative number of bytes");
+            max_attachment_size_ = v.get<std::size_t>();
+        }
     }
     if (timeout_ms_ > 0)
         fetch_.set_timeout(timeout_ms_);
@@ -637,7 +665,8 @@ void PGFetch::fetch_attachment(std::shared_ptr<FetchTask> task)
             if (results.size() != 1 || !results.front().ok() || results.front().rows() != 1)
                 throw std::runtime_error("missing attachment");
             auto attachment = nlohmann::json::parse(results.front().value(0, 0));
-            auto bytes = attachment_bytes(files_path_, attachment.at("relative_path").get<std::string>());
+            auto bytes = attachment_bytes(files_path_, attachment.at("relative_path").get<std::string>(),
+                                          max_attachment_size_);
             auto hash = attachment.at("sha256").get<std::string>();
             if (hash.size() != 64 || sha256_hex(bytes) != hash)
                 throw std::runtime_error("attachment digest mismatch");
@@ -646,6 +675,8 @@ void PGFetch::fetch_attachment(std::shared_ptr<FetchTask> task)
             if ((!url.starts_with("https://") && !url.starts_with("http://")) || !fields.is_object())
                 throw std::runtime_error("invalid attachment destination");
             send_request(task, "PUT", url, fields, std::move(bytes));
+        } catch (const AttachmentTooLarge& e) {
+            do_fail(task, e.what());
         } catch (const std::exception&) {
             do_fail(task, "attachment unavailable");
         }

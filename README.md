@@ -174,6 +174,9 @@ Configuration
 | `timeout` | none | seconds per request; without it a flight is unbounded and nothing is resent |
 | `sweep_age` | 90 | seconds after LISTEN is up before `http.sweep`, and the age it passes; raised to `timeout + 30` if shorter |
 | `sweep_limit` | 100 | rows per `http.sweep` call; a full batch is followed by another on the next heartbeat |
+| `max_attachment_size` | 67108864 (64 MiB) | largest file sent as an attachment (`x-attache-file`), bytes; `0` — no limit. A larger file fails the request with `attachment larger than <n> bytes` — a limit earlier versions did not have: set the key when larger files are sent. The file is read whole into memory on the helper's loop, so the limit bounds both |
+
+Attachments are read under `module.PGFile.path` (default `<prefix>/files`) — the directory PGFile writes and FileServer serves from (`module.FileServer.path`): the two keys must name the same directory.
 
 Installation
 -

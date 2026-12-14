@@ -171,6 +171,7 @@ private:
     Logger&      log_;
     FetchClient  fetch_;
     std::filesystem::path files_path_;
+    std::size_t max_attachment_size_ = 64 * 1024 * 1024;   // max_attachment_size; 0 — none
     long        timeout_ms_;
     long        sweep_age_s_;
     long        sweep_limit_;
