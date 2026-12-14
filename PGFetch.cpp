@@ -156,10 +156,11 @@ PGFetch::PGFetch(Application& app, EventLoop& loop)
             sweep_limit_ = (*cfg)["sweep_limit"].get<long>();
         if (cfg->contains("max_attachment_size")) {
             const auto& v = (*cfg)["max_attachment_size"];
-            if (!v.is_number_unsigned())
-                throw std::invalid_argument(
-                    "PGFetch: max_attachment_size must be a non-negative number of bytes");
-            max_attachment_size_ = v.get<std::size_t>();
+            if (v.is_number_unsigned())
+                max_attachment_size_ = v.get<std::size_t>();
+            else
+                log_.error("PGFetch: max_attachment_size {} is not a non-negative whole number of bytes, "
+                           "the default {} stays", v.dump(), max_attachment_size_);
         }
     }
     if (timeout_ms_ > 0)
